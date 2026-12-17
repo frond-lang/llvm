@@ -21,7 +21,7 @@ permissions:
 #              lld 无 C API,永不进程内)
 #   linkview/  钉死产物下限的链接视图:Linux = manylinux_2_28(glibc 2.28)的
 #              crt + 真身 libc/libm/libdl;Windows = mingw-w64 crt + import 档案
-#              (msvcrt flavor,一切 x64 Windows);macOS 零资产(libSystem 随系统)
+#              (msvcrt flavor,一切 x64 Windows);macOS = libSystem.tbd
 #   VERSION    版本标识(文件名不再隐含版本,由 tag/MANIFEST/VERSION 承载)
 # C 层预编译 .obj(std C 原语 + frond_rt)不在此管道 —— 归 Frond 仓库 release CI。
 #
@@ -215,11 +215,11 @@ jobs:
             printf 'mingw-w64 CRT + import archives (msvcrt flavor).\nFloor: any x64 Windows (msvcrt.dll + kernel32.dll ship with the OS).\nProvenance: niXman mingw-builds 16.1.0 msvcrt-rt_v14-rev0 (pinned URL),\nmingw-w64 runtime — permissive licensing, bundle-ok.\n' \
               > "dist/$NAME/linkview/README.txt"
           else
-            # macOS needs no link-view assets: /usr/lib/libSystem.dylib is
-            # universal and always present; the floor is pinned at link time
-            # via lld -platform_version (BOOTSTRAP_PLAN 4c).
-            printf 'macOS: no link-view assets needed (/usr/lib/libSystem.dylib).\nPin the floor at link time: lld -platform_version macos 11.0 <sdk>.\n' \
-              > "dist/$NAME/linkview/README.txt"
+            # One TAPI file contains libSystem and its reexports for both targets.
+            view="dist/$NAME/linkview/libSystem.tbd"
+            curl -fsSL --retry 3 https://raw.githubusercontent.com/ziglang/zig/0.14.1/lib/libc/darwin/libSystem.tbd -o "$view"
+            echo "cdb2217019505764ef1c0ede11f4702e5cbc8900aae7759bd08aed08ba5e6b33  $view" | shasum -a 256 --check
+            printf 'libSystem link interface from ziglang/zig 0.14.1 (lib/libc/darwin/libSystem.tbd).\n' > "dist/$NAME/linkview/README.txt"
           fi
           ls "dist/$NAME/lib" > "dist/$NAME/MANIFEST.txt"
           ls "dist/$NAME/bin" "dist/$NAME/linkview" >> "dist/$NAME/MANIFEST.txt"
@@ -240,7 +240,7 @@ jobs:
             include/, libllvm.cpp (C API wrapper — compile it on the consumer
             side), bin/lld (self-contained linker: lld-link / ld.lld / ld64.lld
             by argv), linkview/ (pinned link-view assets: mingw CRT + import
-            archives on Windows; README only on macOS — libSystem is universal),
+            archives on Windows; libSystem.tbd on macOS),
             VERSION and MANIFEST.txt. Windows additionally carries the llvm.lib
             import pair + the ordered libllvm-c.args link manifest. The shared
             library exports all C API symbols (runtime-loadable via dlopen).
