@@ -7,6 +7,14 @@ on:
         description: 'Release tag to attach static-lib assets to (created if missing)'
         required: true
         default: 'llvm-static-21.1.8'
+      mode:
+        description: 'Build a Windows ARM64 CI artifact or publish all target archives'
+        required: true
+        type: choice
+        options:
+          - windows-arm64-ci
+          - release-all
+        default: windows-arm64-ci
 
 permissions:
   contents: write
@@ -21,7 +29,7 @@ permissions:
 #              lld 无 C API,永不进程内)
 #   linkview/  钉死产物下限的链接视图:Linux = manylinux_2_28(glibc 2.28)的
 #              crt + 真身 libc/libm/libdl + libgcc.a;Windows = mingw-w64 crt + import 档案
-#              (msvcrt flavor,一切 x64 Windows);macOS = libSystem.tbd
+#              (x64 msvcrt / ARM64 UCRT);macOS = libSystem.tbd
 #   VERSION    版本标识(文件名不再隐含版本,由 tag/MANIFEST/VERSION 承载)
 # C 层预编译 .obj(std C 原语 + frond_rt)不在此管道 —— 归 Frond 仓库 release CI。
 #
@@ -34,21 +42,25 @@ permissions:
 
 env:
   OSX_DEPLOY_TARGET: '11.0'
+  RELEASE_TAG: ${{ inputs.release_tag }}
 
 jobs:
   # ── macOS / Windows:裸 runner(与旧管线相同路径)────────────────────────
   build-native:
     name: ${{ matrix.triple }}
-    timeout-minutes: 180
+    timeout-minutes: ${{ matrix.triple == 'aarch64-w64-windows-gnu' && 300 || 180 }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: macos-latest,   triple: aarch64-apple-darwin }
-          # Intel macOS runners are retired; cross-compile x86_64 on arm64
-          # (Rosetta runs the x86_64 tablegen binaries).
-          - { os: macos-latest,   triple: x86_64-apple-darwin, osx_arch: x86_64 }
-          - { os: windows-latest, triple: x86_64-pc-windows-msvc }
+        include: >-
+          ${{ fromJSON(inputs.mode == 'release-all' &&
+          '[
+          {"os":"macos-latest", "triple":"aarch64-apple-darwin"},
+          {"os":"macos-latest", "triple":"x86_64-apple-darwin", "osx_arch":"x86_64"},
+          {"os":"windows-latest", "triple":"x86_64-pc-windows-msvc"},
+          {"os":"windows-11-arm", "triple":"aarch64-w64-windows-gnu", "msvc_arch":"amd64_arm64"}
+          ]' ||
+          '[{"os":"windows-11-arm", "triple":"aarch64-w64-windows-gnu", "msvc_arch":"amd64_arm64"}]') }}
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -58,7 +70,7 @@ jobs:
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
         with:
-          arch: x64
+          arch: ${{ matrix.msvc_arch || 'x64' }}
 
       - name: Configure LLVM
         shell: bash
@@ -70,6 +82,9 @@ jobs:
             # Full-symbol libLLVM shared library (all C API symbols included):
             # the runtime-loadable companion for Frond's Lib.open / Lib.embed.
             EXTRA="-DLLVM_BUILD_LLVM_DYLIB=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=$OSX_DEPLOY_TARGET"
+          fi
+          if [ "${{ matrix.triple }}" = "aarch64-w64-windows-gnu" ]; then
+            EXTRA="$EXTRA -DLLVM_HOST_TRIPLE=aarch64-pc-windows-msvc"
           fi
           if [ -n "${{ matrix.osx_arch }}" ]; then
             EXTRA="$EXTRA -DCMAKE_OSX_ARCHITECTURES=${{ matrix.osx_arch }}"
@@ -153,7 +168,7 @@ jobs:
             # rename just removes the temptation. The dll's internal name
             # (LLVM-C.dll) is irrelevant to LoadLibraryW-by-path.
             mv "dist/$NAME/lib/LLVM-C.lib" "dist/$NAME/lib/llvm.lib" 2>/dev/null || true
-            cp build/bin/LLVM-C.dll "dist/$NAME/lib/llvm.dll" 2>/dev/null || true
+            cp build/bin/LLVM-C.dll "dist/$NAME/lib/llvm.dll"
             cp build/libllvm-c.args "dist/$NAME/" 2>/dev/null || true
             cp build-lld/bin/lld.exe "dist/$NAME/bin/"
           else
@@ -174,9 +189,35 @@ jobs:
           cp llvm/tools/llvm-shlib/libllvm.cpp "dist/$NAME/"
           # Version stamp: the uniform lib/llvm.* name no longer encodes it.
           printf 'llvm 21.1.8 slim (X86+AArch64)\nrelease tag: %s\n' \
-            "${{ inputs.release_tag }}" > "dist/$NAME/VERSION"
+            "$RELEASE_TAG" > "dist/$NAME/VERSION"
           # ── linkview ──
-          if [ "$RUNNER_OS" = "Windows" ]; then
+          if [ "${{ matrix.triple }}" = "aarch64-w64-windows-gnu" ]; then
+            MGW_VERSION=20261215
+            MGW_NAME="llvm-mingw-$MGW_VERSION-ucrt-aarch64"
+            MGW_ARCHIVE="$RUNNER_TEMP/llvm-mingw.zip"
+            MGW_URL="https://github.com/mstorsjo/llvm-mingw/releases/download/$MGW_VERSION/$MGW_NAME.zip"
+            curl -fsSL --retry 3 -o "$MGW_ARCHIVE" "$MGW_URL"
+            (cd "$RUNNER_TEMP" && echo '229e7ee3a76c1a8a1814691508bbd1671976262f7b63b9c260aeac3bad047bc6  llvm-mingw.zip' | sha256sum --check)
+            7z x -y -o"$RUNNER_TEMP/llvm-mingw" "$MGW_ARCHIVE" \
+              "$MGW_NAME/aarch64-w64-mingw32/lib/crt2.o" \
+              "$MGW_NAME/aarch64-w64-mingw32/lib/libmingw32.a" \
+              "$MGW_NAME/aarch64-w64-mingw32/lib/libmingwex.a" \
+              "$MGW_NAME/aarch64-w64-mingw32/lib/libmsvcrt.a" \
+              "$MGW_NAME/aarch64-w64-mingw32/lib/libkernel32.a" \
+              "$MGW_NAME/aarch64-w64-mingw32/lib/libws2_32.a" \
+              "$MGW_NAME/LICENSE.TXT" \
+              "$MGW_NAME/lib/clang/23/lib/windows/libclang_rt.builtins-aarch64.a"
+            MGW_ROOT="$RUNNER_TEMP/llvm-mingw/$MGW_NAME"
+            MGW="$MGW_ROOT/aarch64-w64-mingw32/lib"
+            for f in crt2.o libmingw32.a libmingwex.a libmsvcrt.a libkernel32.a libws2_32.a; do
+              cp "$MGW/$f" "dist/$NAME/linkview/"
+            done
+            cp "$MGW_ROOT/lib/clang/23/lib/windows/libclang_rt.builtins-aarch64.a" \
+              "dist/$NAME/linkview/libgcc.a"
+            cp "$MGW_ROOT/LICENSE.TXT" "dist/$NAME/linkview/LLVM-MINGW-LICENSE.txt"
+            printf 'llvm-mingw %s UCRT ARM64 link view.\nArchive SHA-256: 229e7ee3a76c1a8a1814691508bbd1671976262f7b63b9c260aeac3bad047bc6\nCompiler-rt builtins are stored as libgcc.a for the Frond linker manifest.\n' \
+              "$MGW_VERSION" > "dist/$NAME/linkview/README.txt"
+          elif [ "$RUNNER_OS" = "Windows" ]; then
             # mingw-w64 CRT + import archives (permissive licensing, bundle-ok):
             # produced exes link msvcrt.dll/kernel32.dll — frozen OS components,
             # so the floor is every x64 Windows ever shipped.
@@ -226,7 +267,34 @@ jobs:
           tar -C dist -czf "$NAME.tar.gz" "$NAME"
           sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
 
+      - name: Check Windows ARM64 binaries
+        if: matrix.triple == 'aarch64-w64-windows-gnu'
+        shell: pwsh
+        run: |
+          $root = 'dist/llvm-static-aarch64-w64-windows-gnu'
+          foreach ($binary in 'lib/llvm.dll', 'bin/lld.exe') {
+            $data = [IO.File]::ReadAllBytes((Join-Path $root $binary))
+            $offset = [BitConverter]::ToInt32($data, 0x3c)
+            if ([BitConverter]::ToUInt16($data, $offset + 4) -ne 0xaa64) {
+              throw "Expected ARM64 PE file at $binary"
+            }
+          }
+          & "$root/bin/lld.exe" -flavor link --version
+          if ($LASTEXITCODE) { throw 'ARM64 lld failed to start' }
+
+      - name: Save Windows ARM64 toolchain for CI
+        if: inputs.mode == 'windows-arm64-ci'
+        uses: actions/upload-artifact@v4
+        with:
+          name: llvm-static-${{ matrix.triple }}
+          path: |
+            llvm-static-*.tar.gz
+            llvm-static-*.tar.gz.sha256
+          compression-level: 0
+          if-no-files-found: error
+
       - name: Upload to release
+        if: inputs.mode == 'release-all'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.release_tag }}
@@ -251,6 +319,7 @@ jobs:
   # ── Linux:manylinux_2_28 容器(glibc 2.28 地板 = 机制允许的下限)─────────
   build-linux:
     name: ${{ matrix.triple }}
+    if: inputs.mode == 'release-all'
     timeout-minutes: 240
     strategy:
       fail-fast: false
@@ -350,7 +419,7 @@ jobs:
           cp -R build/include/. "dist/$NAME/include/"
           cp llvm/tools/llvm-shlib/libllvm.cpp "dist/$NAME/"
           printf 'llvm 21.1.8 slim (X86+AArch64)\nrelease tag: %s\n' \
-            "${{ inputs.release_tag }}" > "dist/$NAME/VERSION"
+            "$RELEASE_TAG" > "dist/$NAME/VERSION"
           # ── linkview:容器自身的 crt + 真身 libc(glibc 2.28 地板)─────────
           # gcc -print-file-name 解析当前工具链的确切路径(不猜目录)。
           # glibc 2.34 之前 dl/m 尚未并入 libc → 三件都带(frndc 自身 dlopen
