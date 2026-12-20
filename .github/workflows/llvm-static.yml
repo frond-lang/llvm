@@ -43,6 +43,7 @@ permissions:
 env:
   OSX_DEPLOY_TARGET: '11.0'
   RELEASE_TAG: ${{ inputs.release_tag }}
+  BUILTINS_RUST_VERSION: '1.100.0'
 
 jobs:
   # ── macOS / Windows:裸 runner(与旧管线相同路径)────────────────────────
@@ -71,6 +72,24 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: ${{ matrix.msvc_arch || 'x64' }}
+
+      - name: Install Windows ARM64 binary128 helpers
+        if: matrix.triple == 'aarch64-w64-windows-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$BUILTINS_RUST_VERSION" --profile minimal \
+            --target aarch64-pc-windows-msvc --component rust-src
+          libdir="$(rustc "+$BUILTINS_RUST_VERSION" --print target-libdir --target aarch64-pc-windows-msvc)"
+          sysroot="$(rustc "+$BUILTINS_RUST_VERSION" --print sysroot)"
+          builtins=("$(cygpath -u "$libdir")"/libcompiler_builtins-*.rlib)
+          test "${#builtins[@]}" -eq 1
+          test -s "${builtins[0]}"
+          view="dist/llvm-static-${{ matrix.triple }}/linkview"
+          mkdir -p "$view"
+          cp "${builtins[0]}" "$view/libcompiler_builtins.a"
+          cp "$(cygpath -u "$sysroot")/lib/rustlib/src/rust/library/compiler-builtins/LICENSE.txt" \
+            "$view/COMPILER-BUILTINS-LICENSE.txt"
 
       - name: Configure LLVM
         shell: bash
@@ -217,6 +236,8 @@ jobs:
             cp "$MGW_ROOT/LICENSE.TXT" "dist/$NAME/linkview/LLVM-MINGW-LICENSE.txt"
             printf 'llvm-mingw %s UCRT ARM64 link view.\nArchive SHA-256: 229e7ee3a76c1a8a1814691508bbd1671976262f7b63b9c260aeac3bad047bc6\nCompiler-rt builtins are stored as libgcc.a for the Frond linker manifest.\n' \
               "$MGW_VERSION" > "dist/$NAME/linkview/README.txt"
+            printf 'libcompiler_builtins.a supplies binary128 helpers from Rust %s (aarch64-pc-windows-msvc).\n' \
+              "$BUILTINS_RUST_VERSION" >> "dist/$NAME/linkview/README.txt"
           elif [ "$RUNNER_OS" = "Windows" ]; then
             # mingw-w64 CRT + import archives (permissive licensing, bundle-ok):
             # produced exes link msvcrt.dll/kernel32.dll — frozen OS components,
@@ -271,16 +292,37 @@ jobs:
         if: matrix.triple == 'aarch64-w64-windows-gnu'
         shell: pwsh
         run: |
-          $root = 'dist/llvm-static-aarch64-w64-windows-gnu'
-          foreach ($binary in 'lib/llvm.dll', 'bin/lld.exe') {
-            $data = [IO.File]::ReadAllBytes((Join-Path $root $binary))
+          if ($env:RUNNER_ARCH -ne 'ARM64') { throw 'Expected an ARM64 runner' }
+          function Assert-Arm64Binary([string]$binary) {
+            $data = [IO.File]::ReadAllBytes($binary)
             $offset = [BitConverter]::ToInt32($data, 0x3c)
-            if ([BitConverter]::ToUInt16($data, $offset + 4) -ne 0xaa64) {
+            if ([BitConverter]::ToUInt32($data, $offset) -ne 0x4550 -or
+                [BitConverter]::ToUInt16($data, $offset + 4) -ne 0xaa64) {
               throw "Expected ARM64 PE file at $binary"
             }
           }
+          $root = 'dist/llvm-static-aarch64-w64-windows-gnu'
+          $view = "$root/linkview"
+          Assert-Arm64Binary "$root/lib/llvm.dll"
+          Assert-Arm64Binary "$root/bin/lld.exe"
           & "$root/bin/lld.exe" -flavor link --version
           if ($LASTEXITCODE) { throw 'ARM64 lld failed to start' }
+          # The import library records LLVM-C.dll even though Frond loads llvm.dll by path.
+          Copy-Item "$root/lib/llvm.dll" LLVM-C.dll
+          & cl.exe /nologo /MT "/I$root/include" .github/scripts/windows-arm64-probe.c "$root/lib/llvm.lib" /Fe:emit-probe.exe
+          if ($LASTEXITCODE) { throw 'Could not build the LLVM C API probe' }
+          Assert-Arm64Binary 'emit-probe.exe'
+          & ./emit-probe.exe
+          if ($LASTEXITCODE) { throw 'LLVM did not emit the ARM64 probe object' }
+          & "$root/bin/lld.exe" -flavor link /lldmingw probe.o "$view/crt2.o" "$view/libmingw32.a" `
+            "$view/libmingwex.a" "$view/libgcc.a" "$view/libmsvcrt.a" "$view/libkernel32.a" `
+            "$view/libcompiler_builtins.a" /entry:mainCRTStartup /subsystem:console /out:probe.exe
+          if ($LASTEXITCODE) { throw 'Could not link the binary128 probe' }
+          Assert-Arm64Binary 'probe.exe'
+          & ./probe.exe
+          if ($LASTEXITCODE -ne 42) { throw "ARM64 binary128 probe returned $LASTEXITCODE, expected 42" }
+          Write-Host 'ARM64 code generation, linking and binary128 execution passed (exit 42).'
+          exit 0
 
       - name: Save Windows ARM64 toolchain for CI
         if: inputs.mode == 'windows-arm64-ci'
